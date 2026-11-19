@@ -161,7 +161,7 @@ if __name__ == "__main__":
     train_data = tfds.as_numpy(tfds.load("mnist", split="train", batch_size=-1, as_supervised=True))
     test_data = tfds.as_numpy(tfds.load("mnist", split="test", batch_size=-1, as_supervised=True))
 
-    NUM_TRAIN_BATCHES = train_data[0].shape[0] // 16
+    NUM_TRAIN_BATCHES = train_data[0].shape[0] // 32
     NUM_TEST_BATCHES = test_data[0].shape[0] // 16
 
     NUM_EPOCHS = 10
