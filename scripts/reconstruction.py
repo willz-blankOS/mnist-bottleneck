@@ -4,6 +4,8 @@ os.environ["XLA_CLIENT_MEM_FRACTION"] = "0.85"
 
 from pathlib import Path
 
+import numpy as np
+
 import jax
 import jax.numpy as jnp
 import flax.nnx as nnx
@@ -166,9 +168,10 @@ if __name__ == "__main__":
     )[0]
 
     NUM_EPOCHS = 10
-    BATCH_SIZE = 16
-    NUM_TRAIN_BATCHES = train_images.shape[0] // BATCH_SIZE
-    NUM_TEST_BATCHES = test_images.shape[0] // BATCH_SIZE
+    TRAIN_BATCH_SIZE = 32
+    TEST_BATCH_SIZE = 16
+    NUM_TRAIN_BATCHES = train_images.shape[0] // TRAIN_BATCH_SIZE
+    NUM_TEST_BATCHES = test_images.shape[0] // TEST_BATCH_SIZE
 
     console.print("Dataset shape:")
     console.print(f"train images shape: {train_images[0].shape}")
@@ -240,11 +243,19 @@ if __name__ == "__main__":
         iteration = epoch * NUM_TEST_BATCHES + 1
         for test_batch in batch_train_images:
             _, bottleneck = encoder(test_batch)
-            reconstructed_image = decoder(bottleneck)
-            test_loss = jnp.mean((reconstructed_image - test_batch)**2)
+            reconstructed_images = decoder(bottleneck)
+            test_loss = jnp.mean((reconstructed_images - test_batch)**2)
             batch_test_losses.append(test_loss)
             writer.scalar("test loss", float(test_loss), iteration)
+
             iteration += 1
+
+        # Display a random image from each batch
+        choice_key = rngs()
+        sample_images = jax.random.choice(choice_key, jnp.array(test_images), shape=(5,)),
+        sample_reconstructed = decoder(encoder(sample_images / 256)[-1]) * 256
+        writer.image("Image samples", np.array(sample_images), max_outputs=5, step=epoch)
+        writer.image("Reconstructed Images", np.array(sample_reconstructed), max_outputs=5, step=epoch)
 
         epoch_test_loss = sum(batch_test_losses) / len(batch_test_losses)
 
