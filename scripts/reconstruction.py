@@ -141,7 +141,7 @@ def encoder_loss_fn(
     output, bottleneck = model(image)
     generated_image = decoder(bottleneck)
     reconstruction_loss = jnp.mean((image - generated_image)**2)
-    sigreg_loss = sigreg(output, rngs=rngs)
+    sigreg_loss = sigreg(output, rngs=rngs).mean()
     loss = lam * reconstruction_loss + (1 - lam) * sigreg_loss
     return loss, bottleneck
 
