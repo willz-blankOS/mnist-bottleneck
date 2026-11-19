@@ -46,13 +46,15 @@ class ThickMaterialBar(ProgressColumn):
 
 
 def sigreg(x: jax.Array, num_slices: int = 256, *, rngs: nnx.Rngs):
-    A = jax.random.normal(rngs(), (x.shape[1], num_slices))
-    A /= jnp.linalg.norm(A, axis=0)
+    A = jax.random.normal(rngs(), (x.shape[2], num_slices))
+    A /= jnp.linalg.norm(A, axis=1)[...,None]
+    A = A[None,:].repeat(x.shape[0], axis=0)
 
     t = jnp.linspace(-5, 5, 17)
     exp_f = jnp.exp(-0.5 * t**2)
-    x_t = (x @ A)[:,:,None] * t[None,:]
-    ecf = jnp.exp(1j * x_t).mean(0)
+    x_t = (x @ A)[:,:,:,None] * t[None,None,None,:].repeat(x.shape[0], axis=0)
+    ecf = jnp.exp(1j * x_t).mean(1)
+    ecf = ecf.mean(1)
 
     err = jnp.abs(ecf - exp_f)**2 * exp_f
-    return jnp.trapezoid(err, t, axis=1) * x.shape[0]
+    return jnp.trapezoid(err, t, axis=1) * x.shape[1]
