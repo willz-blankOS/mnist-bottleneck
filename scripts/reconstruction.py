@@ -1,8 +1,20 @@
 import gc
 import os
-os.environ["XLA_CLIENT_MEM_FRACTION"] = "0.85"
-
 from pathlib import Path
+
+CURR_DIR = Path(__file__).resolve().parent
+TENSORBOARD_LOG_DIR = Path(CURR_DIR.parent, ".logs")
+JAX_CACHE_DIR = Path(CURR_DIR.parent, ".jax_cache")
+
+os.environ["XLA_CLIENT_MEM_FRACTION"] = "0.9"
+os.environ["XLA_FLAGS"] = (
+    '--xla_gpu_triton_gemm_any=true '
+    '--xla_gpu_enable_latency_hiding_scheduler=true '
+    '--xla_gpu_enable_command_buffer="" '
+)
+os.environ["JAX_ENABLE_COMPILATION_CACHE"] = 'yes'
+os.environ["JAX_COMPILATION_CACHE_DIR"] = JAX_CACHE_DIR.as_posix()
+os.environ["TF_CPP_MIN_LOG_LEVEL"]='0'
 
 import numpy as np
 
@@ -28,9 +40,6 @@ from rich.progress import (
     BarColumn
 )
 
-CURR_DIR = Path(__file__).resolve().parent
-TENSORBOARD_LOG_DIR = Path(CURR_DIR.parent, ".logs")
-
 console = Console(width=100, force_terminal=True)
 epoch_progress = Progress(
     TextColumn("[bold]{progress.description[task.description]}"),
@@ -42,7 +51,7 @@ epoch_progress = Progress(
 )
 
 class Mamba3Encoder(nnx.Module):
-    def __init__(self, cfg: Mamba3_Config, *, rngs: nnx.Rngs):
+    def __init__(self, cfg: Mamba3_Config, bottleneck_dims: int, *, rngs: nnx.Rngs):
         super().__init__()
 
         self.n_layers = 2 * cfg.num_mamba_layers
@@ -66,7 +75,8 @@ class Mamba3Encoder(nnx.Module):
         self.layers = nnx.List(layers)
         self.norms = nnx.List(norms)
 
-        self.out_proj = MLP(cfg.hidden_dims, cfg.mlp_inner_dims, rngs=rngs)
+        self.out_proj = nnx.Linear(cfg.hidden_dims, bottleneck_dims, rngs=rngs)
+        self.out_mlp = MLP(bottleneck_dims, cfg.mlp_inner_dims, rngs=rngs)
 
     def __call__(self, x: jax.Array):
         x = self.in_proj(x)
@@ -80,13 +90,15 @@ class Mamba3Encoder(nnx.Module):
             else:
                 output = output + layer(self.norms[i](x))
 
-        bottleneck = self.out_proj(output[:,-1])
+        bottleneck = self.out_proj(output[:,-1,:])
+        bottleneck = self.out_mlp(bottleneck)
 
         return output, bottleneck
 
 class Decoder(nnx.Module):
-    def __init__(self, cfg: Mamba3_Config, *, rngs: nnx.Rngs):
+    def __init__(self, cfg: Mamba3_Config, bottleneck_dims: int, *, rngs: nnx.Rngs):
         super().__init__()
+        self.in_proj = nnx.Linear(bottleneck_dims, cfg.hidden_dims, rngs=rngs)
 
         num_layers = cfg.num_mamba_layers * 2 + 1
 
@@ -112,10 +124,12 @@ class Decoder(nnx.Module):
         )
 
     def __call__(self, x: jax.Array):
+        x = self.in_proj(x[:,None,:])
         image_padding = self.padding.get_value()[None,:].repeat(784, axis=0)
         x = jnp.concat(
-            [x[:,None,:], image_padding[None,:].repeat(x.shape[0], axis=0)], axis=1
+            [x, image_padding[None,:].repeat(x.shape[0], axis=0)], axis=1
         )
+        print(x.shape)
         output = jnp.zeros_like(x) + x
         for i, layer in enumerate(self.layers):
             if i % 2 == 0:
@@ -130,25 +144,41 @@ class Decoder(nnx.Module):
         
         return image
 
-@jax.jit
-def encoder_loss_fn(
-    model: Mamba3Encoder, 
-    decoder: Decoder, 
-    image: jax.Array, 
-    lam: float,
-    rngs: nnx.Rngs
-):
-    output, bottleneck = model(image)
-    generated_image = decoder(bottleneck)
-    reconstruction_loss = jnp.mean((image - generated_image)**2)
-    sigreg_loss = sigreg(output, rngs=rngs).mean()
-    loss = lam * reconstruction_loss + (1 - lam) * sigreg_loss
-    return loss, bottleneck
+class EncoderDecoder(nnx.Module):
+    def __init__(self, cfg: Mamba3_Config, bottleneck_dims: int, rngs: nnx.Rngs):
+        super().__init__()
+        self.bottleneck_dims = bottleneck_dims
+        self.encoder = Mamba3Encoder(cfg, bottleneck_dims, rngs=rngs)
+        self.decoder = Decoder(cfg, bottleneck_dims, rngs=rngs)
+
+    def __call__(self, image: jax.Array):
+        output, bottleneck = self.encoder(image)
+        reconstructed_image = self.decoder(jax.lax.stop_gradient(bottleneck)) 
+        return output, bottleneck, reconstructed_image
 
 @jax.jit
-def decoder_loss_fn(model: Decoder, bottleneck: jax.Array, image: jax.Array):
-    generated_image = model(bottleneck)
-    return jnp.mean((image - generated_image)**2)
+def reconstruct_image(encoder: Mamba3Encoder, decoder: Decoder, image: jax.Array):
+    return decoder(encoder(image)[1])
+
+@jax.jit
+def loss_fn(
+    model: Mamba3Encoder, 
+    image: jax.Array, 
+    srho: float,
+    rngs: nnx.Rngs
+):
+    output, _, reconstructed_image = model(image)
+    reconstruction_loss = jnp.mean((image - reconstructed_image)**2)
+    sigreg_loss = sigreg(output, rngs=rngs).mean()
+    vic_loss_mean = (jnp.mean(image) - jnp.mean(reconstructed_image))**2
+    vic_loss_var = jnp.mean((jnp.var(image) - jnp.var(reconstructed_image))**2)
+    loss = reconstruction_loss + srho * sigreg_loss + vic_loss_mean + vic_loss_var
+    return loss
+
+@jax.jit
+def reconstruction_loss(encoder, decoder, image):
+    reconstructed_image = decoder(encoder(image)[-1])
+    return jnp.mean((image - reconstructed_image)**2)
 
 if __name__ == "__main__":
     cfg = Mamba3_Config(
@@ -156,8 +186,8 @@ if __name__ == "__main__":
         state_dims=8, 
         heads=4,
         rank_size=4,
-        mlp_inner_dims=52,
-        num_mamba_layers=6
+        mlp_inner_dims=56,
+        num_mamba_layers=2
     )
 
     train_images = tfds.as_numpy(
@@ -182,8 +212,7 @@ if __name__ == "__main__":
     console.print("-"*100, style="bold")
 
     rngs = nnx.Rngs(29, param=41)
-    encoder = Mamba3Encoder(cfg, rngs=rngs)
-    decoder = Decoder(cfg, rngs=rngs)
+    model = EncoderDecoder(cfg, bottleneck_dims=54, rngs=rngs)
 
     tx = optax.chain(
         optax.clip_by_global_norm(1.0),
@@ -196,8 +225,7 @@ if __name__ == "__main__":
             b2=0.995
         )
     )
-    encoder_optimizer = nnx.Optimizer(encoder, tx, wrt=nnx.Param)
-    decoder_optimizer = nnx.Optimizer(decoder, tx, wrt=nnx.Param)
+    optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
 
     writer = tensorboard.SummaryWriter(
         Path(TENSORBOARD_LOG_DIR, "reconstruction").as_posix()
@@ -217,56 +245,42 @@ if __name__ == "__main__":
         batch_train_images = jnp.split(jnp.astype(train_images, jnp.bfloat16) / 256, NUM_TRAIN_BATCHES)
         batch_test_images = jnp.split(jnp.astype(test_images, jnp.bfloat16) / 256, NUM_TEST_BATCHES)
 
-        batch_encoder_losses = []
-        batch_decoder_losses = []
+        batch_losses = []
         iteration = epoch * NUM_TRAIN_BATCHES + 1
         for train_batch in batch_train_images:
-            (encoder_loss, bottleneck), encoder_grads = nnx.value_and_grad(encoder_loss_fn)(
-                encoder, decoder, train_batch, 0.95, rngs
-            )
-            decoder_loss, decoder_grads = nnx.value_and_grad(decoder_loss_fn)(
-                decoder, bottleneck, train_batch, rngs
+            loss, grads = nnx.value_and_grad(loss_fn)(
+                model, train_batch, 0.05, rngs
             )
 
-            batch_encoder_losses.append(encoder_loss)
-            batch_decoder_losses.append(decoder_loss)
-            writer.scalar("encoder train loss", float(encoder_loss), iteration)
-            writer.scalar("decoder train loss", float(decoder_loss), iteration)
-            encoder_optimizer.update(encoder, encoder_grads)
-            decoder_optimizer.update(decoder, decoder_grads)
+            batch_losses.append(loss)
+            writer.scalar("train loss", float(loss), iteration)
+            optimizer.update(model, grads)
             iteration += 1
 
-        epoch_encoder_loss = sum(batch_encoder_losses) / len(batch_encoder_losses)
-        epoch_decoder_loss = sum(batch_decoder_losses) / len(batch_decoder_losses)
+        epoch_loss = sum(batch_losses) / len(batch_losses)
 
         batch_test_losses = []
         iteration = epoch * NUM_TEST_BATCHES + 1
-        for test_batch in batch_train_images:
-            _, bottleneck = encoder(test_batch)
-            reconstructed_images = decoder(bottleneck)
-            test_loss = jnp.mean((reconstructed_images - test_batch)**2)
-            batch_test_losses.append(test_loss)
+        for test_batch in batch_test_images:
+            test_loss = reconstruction_loss(model.encoder, model.decoder, test_batch)
             writer.scalar("test loss", float(test_loss), iteration)
-
             iteration += 1
 
         # Display a random image from each batch
         choice_key = rngs()
-        sample_images = jax.random.choice(choice_key, jnp.array(test_images), shape=(5,)),
-        sample_reconstructed = decoder(encoder(sample_images / 256)[-1]) * 256
+        sample_images = jax.random.choice(choice_key, jnp.array(test_images) / 256, shape=(5,))
+        sample_reconstructed = reconstruct_image(model.encoder, model.decoder, sample_images) * 256
         writer.image("Image samples", np.array(sample_images), max_outputs=5, step=epoch)
         writer.image("Reconstructed Images", np.array(sample_reconstructed), max_outputs=5, step=epoch)
 
         epoch_test_loss = sum(batch_test_losses) / len(batch_test_losses)
 
         epoch_progress.print(
-            f"Epoch {epoch+1}/{NUM_EPOCHS} encoder loss: {epoch_encoder_loss} | decoder loss: {epoch_decoder_loss}\n"
-            f"Test loss: {batch_test_losses}"
+            f"Epoch {epoch+1}/{NUM_EPOCHS} loss: {epoch_loss}\n"
+            f"Test loss: {epoch_test_loss}"
         )
         epoch_progress.print("-"*100)
 
-        del train_images, test_images
-        gc.collect()
 
     writer.flush()
     writer.close()
