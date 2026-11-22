@@ -83,7 +83,7 @@ class Mamba3Encoder(nnx.Module):
         x = x.reshape(x.shape[0], x.shape[1] * x.shape[2], x.shape[3])
         padding = self.x_padding.get_value()[None,None,:].repeat(x.shape[0], axis=0)
         x = jnp.concatenate([x, padding], axis=1)
-        output = jnp.zeros_like(x) + self.in_norm(x)
+        output = jnp.zeros_like(x) + x
         for i, layer in enumerate(self.layers):
             if i % 2 == 0:
                 output = output + layer(self.norms[i](x))[1]
@@ -119,13 +119,13 @@ class Decoder(nnx.Module):
 
         self.out_proj = nnx.Linear(
             cfg.hidden_dims,
-            1,
+            16,
             rngs=rngs
         )
 
     def __call__(self, x: jax.Array):
         x = self.in_proj(x[:,None,:])
-        image_padding = self.padding.get_value()[None,:].repeat(784, axis=0)
+        image_padding = self.padding.get_value()[None,:].repeat(49, axis=0)
         x = jnp.concat(
             [x, image_padding[None,:].repeat(x.shape[0], axis=0)], axis=1
         )
@@ -138,8 +138,9 @@ class Decoder(nnx.Module):
                 output = output + layer(self.norms[i](output))
 
         image = self.out_proj(output)[:,1:]
-        image = jnp.split(image, 28, axis=1)
-        image = jnp.stack(image, axis=1)
+        image = jnp.split(image, 4, axis=-1)
+        image = jnp.stack(image, axis=2)
+        image = image.reshape(x.shape[0], 28, 28, 1)
         image = jax.nn.sigmoid(image)
         
         return image
@@ -264,6 +265,7 @@ if __name__ == "__main__":
         for test_batch in batch_test_images:
             test_loss = reconstruction_loss(model.encoder, model.decoder, test_batch)
             writer.scalar("test loss", float(test_loss), iteration)
+            batch_test_losses.append(test_loss)
             iteration += 1
 
         # Display a random image from each batch
